@@ -13,9 +13,13 @@ npm run dev
 
 The development command starts the Vite website and the Node API. The API persists accounts, events, sessions, and registrations in `data/voluncrew.json`; set `VOLUNCREW_DATA_FILE` to change the database location.
 
+App screens use URL routes (for example, `/events/festival`, `/shifts`, `/certificates`, and `/approvals`), so refreshing or using browser back/forward restores the active screen and its relevant event or registration.
+
 On first visit, create the workspace administrator. Volunteers can register directly; coordinator and organizer requests need admin approval. Admins can manage roles and events, while approved coordinators, organizers, and admins can scan volunteer passes for check-in.
 
 Volunteers can submit medical or security SOS requests with their assigned station or a manually entered location. Requests are saved in the event team’s urgent requests inbox; the app does not contact emergency services. In immediate danger, call 112 or ask event staff for help.
+
+After a staff member checks in a volunteer, a coordinator can open **Approvals** and approve the shift’s hours. Approval issues the certificate immediately; the volunteer can download its PDF from **Profile → View digital certificates** or the completed shift. Organizers and admins can also review certificate approvals from their dashboard.
 
 QR check-in uses `BarcodeDetector` when the browser supports it and provides a manual code entry fallback. Camera access requires localhost or HTTPS.
 
@@ -27,7 +31,6 @@ Build and run the production image with persistent application data:
 
 ```sh
 docker build -t voluncrew .
-
 docker volume create voluncrew-data
 docker run --name voluncrew -p 3001:3001 --mount source=voluncrew-data,target=/app/data voluncrew
 ```

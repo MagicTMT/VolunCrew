@@ -7,9 +7,104 @@ import '@fontsource/inter/latin-600.css';
 import '@fontsource/inter/latin-700.css';
 import { api } from './api';
 import { VenueMap } from './PassAndMap';
+import { certificateFromBooking, certificateIsAvailable, generateCertificatePdf } from './certificates';
 import './styles.css';
 
 const roleNames = { volunteer: 'Volunteer', coordinator: 'Coordinator', organizer: 'Organizer', admin: 'Administrator' };
+
+function readAppRoute() {
+  const url = new URL(window.location.href);
+  const segments = url.pathname.split('/').filter(Boolean).map((part) => {
+    try { return decodeURIComponent(part); } catch { return ''; }
+  });
+  const route = { page: 'events', authMode: 'welcome', eventId: null, bookingId: null, certificateId: null, sosRequestId: null, selection: { shiftIndex: 0, stationIndex: 0 }, shiftTab: 'upcoming', adminTab: 'overview' };
+  if (!segments.length) {
+    route.page = 'welcome';
+    return route;
+  }
+  if (['welcome', 'login', 'register', 'setup'].includes(segments[0])) {
+    route.page = 'welcome';
+    route.authMode = { welcome: 'welcome', login: 'login', register: 'register', setup: 'setup' }[segments[0]];
+  } else if (segments[0] === 'events') {
+    if (segments[1]) {
+      route.eventId = segments[1];
+      route.page = segments[2] === 'register' ? 'registration' : 'details';
+      const readIndex = (key) => {
+        const value = Number(url.searchParams.get(key));
+        return Number.isInteger(value) && value >= 0 ? value : 0;
+      };
+      route.selection = {
+        shiftIndex: readIndex('shift'),
+        stationIndex: readIndex('station'),
+      };
+    }
+  } else if (segments[0] === 'registrations' && segments[2] === 'confirmation') {
+    route.page = 'confirmation';
+    route.bookingId = segments[1];
+  } else if (segments[0] === 'confirmation') {
+    route.page = 'confirmation';
+  } else if (segments[0] === 'passes') {
+    route.page = 'pass';
+    route.bookingId = segments[1] || null;
+  } else if (segments[0] === 'map') {
+    route.page = 'map';
+    route.bookingId = segments[1] || null;
+  } else if (segments[0] === 'shifts') {
+    route.page = 'shifts';
+    route.shiftTab = url.searchParams.get('tab') === 'completed' ? 'completed' : 'upcoming';
+  } else if (segments[0] === 'scan') route.page = 'scan';
+  else if (segments[0] === 'sos' && segments[1] === 'confirmation') {
+    route.page = 'sos-confirmation';
+    route.sosRequestId = segments[2] || null;
+  } else if (segments[0] === 'sos' && segments[1] === 'requests') route.page = 'sos-inbox';
+  else if (segments[0] === 'sos') route.page = 'sos';
+  else if (segments[0] === 'approvals') route.page = 'approvals';
+  else if (segments[0] === 'admin') {
+    route.page = 'admin';
+    route.adminTab = ['people', 'events'].includes(url.searchParams.get('tab')) ? url.searchParams.get('tab') : 'overview';
+  }
+  else if (segments[0] === 'profile') route.page = 'profile';
+  else if (segments[0] === 'certificates') {
+    route.page = segments[2] === 'download' ? 'pdf-download' : segments[1] ? 'certificate-preview' : 'certificates';
+    route.certificateId = segments[1] || null;
+  }
+  return route;
+}
+
+function appPathFor(page, context = {}) {
+  const encode = (value) => encodeURIComponent(value);
+  const id = (value) => value ? `/${encode(value)}` : '';
+  if (page === 'welcome') return ({ welcome: '/', login: '/login', register: '/register', setup: '/setup' })[context.authMode || 'welcome'];
+  if (page === 'details') return `/events${id(context.eventId)}`;
+  if (page === 'registration') {
+    const query = new URLSearchParams({ shift: String(context.selection?.shiftIndex || 0), station: String(context.selection?.stationIndex || 0) });
+    return `/events${id(context.eventId)}/register?${query}`;
+  }
+  if (page === 'confirmation') return context.bookingId ? `/registrations${id(context.bookingId)}/confirmation` : '/confirmation';
+  if (page === 'pass') return `/passes${id(context.bookingId)}`;
+  if (page === 'map') return `/map${id(context.bookingId)}`;
+  if (page === 'shifts') return context.shiftTab === 'completed' ? '/shifts?tab=completed' : '/shifts';
+  if (page === 'sos-confirmation') return `/sos/confirmation${id(context.sosRequestId)}`;
+  if (page === 'sos-inbox') return '/sos/requests';
+  if (page === 'certificate-preview') return `/certificates${id(context.certificateId)}`;
+  if (page === 'pdf-download') return `/certificates${id(context.certificateId)}/download`;
+  if (page === 'admin' && ['people', 'events'].includes(context.adminTab)) return `/admin?tab=${context.adminTab}`;
+  const paths = { events: '/events', scan: '/scan', sos: '/sos', approvals: '/approvals', admin: '/admin', profile: '/profile', certificates: '/certificates' };
+  return paths[page] || '/events';
+}
+
+function pageForAccount(route, user, bookings) {
+  const defaultPage = user.role === 'admin' || user.role === 'organizer' ? 'admin' : 'events';
+  let page = route.page === 'welcome' ? defaultPage : route.page;
+  const canScan = ['coordinator', 'organizer', 'admin'].includes(user.role);
+  const canAdmin = ['organizer', 'admin'].includes(user.role);
+  if (page === 'admin' && !canAdmin) page = 'events';
+  if (['approvals', 'scan', 'sos-inbox'].includes(page) && !canScan) page = 'events';
+  if (['confirmation', 'pass', 'map'].includes(page) && route.bookingId && !bookings.some((booking) => booking.id === route.bookingId)) {
+    page = 'shifts';
+  }
+  return page;
+}
 
 function Button({ children, primary = false, className = '', ...props }) {
   return <button className={`button ${primary ? 'primary' : ''} ${className}`} {...props}>{children}</button>;
@@ -272,15 +367,15 @@ function Registration({ event, selection, setSelection, back, confirm, busy }) {
     <button className="back-link" onClick={back}>← Back to event</button>
     <div className="page-intro"><div><span className="eyebrow">ALMOST THERE</span><h1>Choose your shift.</h1><p>Pick a time and the station where you’d like to help.</p></div></div>
     <fieldset className="option-field"><legend>1. Your shift</legend><div className="option-grid">
-      {event.shifts.map((shift, index) => <label key={shift.name} className={`option-card ${selection.shift === index ? 'selected' : ''}`}>
-        <input type="radio" name="shift" checked={selection.shift === index} onChange={() => setSelection({ ...selection, shift: index })} />
-        <span className="option-mark">{selection.shift === index ? '✓' : ''}</span><strong>{shift.name}</strong><span>{shift.time}</span><small>{shift.hours} volunteering hours</small>
+      {event.shifts.map((shift, index) => <label key={shift.name} className={`option-card ${selection.shiftIndex === index ? 'selected' : ''}`}>
+        <input type="radio" name="shift" checked={selection.shiftIndex === index} onChange={() => setSelection({ ...selection, shiftIndex: index })} />
+        <span className="option-mark">{selection.shiftIndex === index ? '✓' : ''}</span><strong>{shift.name}</strong><span>{shift.time}</span><small>{shift.hours} volunteering hours</small>
       </label>)}
     </div></fieldset>
     <fieldset className="option-field"><legend>2. Your station</legend><div className="option-grid station-grid">
-      {event.stations.map((station, index) => <label key={station.name} className={`option-card ${selection.station === index ? 'selected' : ''}`}>
-        <input type="radio" name="station" checked={selection.station === index} onChange={() => setSelection({ ...selection, station: index })} />
-        <span className="option-mark">{selection.station === index ? '✓' : ''}</span><strong>{station.name}</strong><span>{station.places} places available</span>
+      {event.stations.map((station, index) => <label key={station.name} className={`option-card ${selection.stationIndex === index ? 'selected' : ''}`}>
+        <input type="radio" name="station" checked={selection.stationIndex === index} onChange={() => setSelection({ ...selection, stationIndex: index })} />
+        <span className="option-mark">{selection.stationIndex === index ? '✓' : ''}</span><strong>{station.name}</strong><span>{station.places} places available</span>
       </label>)}
     </div></fieldset>
     <div className="notice"><span>✦</span><p>Your coordinator and arrival instructions will be included with your confirmed shift.</p></div>
@@ -288,17 +383,17 @@ function Registration({ event, selection, setSelection, back, confirm, busy }) {
   </div>;
 }
 
-function Shifts({ bookings, onPass, onMap, onBrowse }) {
-  const [tab, setTab] = useState('upcoming');
+function Shifts({ bookings, tab, onTabChange, onPass, onMap, onBrowse, onCertificates }) {
   const filtered = tab === 'completed' ? bookings.filter((item) => item.checkedInAt) : bookings.filter((item) => !item.checkedInAt);
   return <div className="page-stack">
     <div className="page-intro"><div><span className="eyebrow">YOUR VOLUNTEER JOURNEY</span><h1>My shifts.</h1><p>Everything you need for the day, all in one place.</p></div></div>
-    <div className="tab-row"><button className={tab === 'upcoming' ? 'active' : ''} onClick={() => setTab('upcoming')}>Upcoming <span>{bookings.filter((item) => !item.checkedInAt).length}</span></button><button className={tab === 'completed' ? 'active' : ''} onClick={() => setTab('completed')}>Completed <span>{bookings.filter((item) => item.checkedInAt).length}</span></button></div>
+    <div className="tab-row"><button className={tab === 'upcoming' ? 'active' : ''} onClick={() => onTabChange('upcoming')}>Upcoming <span>{bookings.filter((item) => !item.checkedInAt).length}</span></button><button className={tab === 'completed' ? 'active' : ''} onClick={() => onTabChange('completed')}>Completed <span>{bookings.filter((item) => item.checkedInAt).length}</span></button></div>
     {filtered.length ? <div className="shift-list">{filtered.map((booking) => <article className="shift-card" key={booking.id}>
       <div className="shift-header"><span className={`tag ${booking.checkedInAt ? 'tag-done' : ''}`}>{booking.checkedInAt ? 'Checked in' : 'Confirmed'}</span><span>{booking.event.category}</span></div>
       <h2>{booking.event.title}</h2><p>{booking.event.date} · {booking.shift.time} · {booking.shift.hours} hours</p>
       <div className="shift-location">⌖ <span>{booking.station.name} · {booking.event.location}</span></div>
       <div className="shift-actions"><Button primary onClick={() => onPass(booking)}>Open QR pass</Button><Button onClick={() => onMap(booking)}>View venue map</Button></div>
+      {booking.checkedInAt && <Button onClick={onCertificates}>View my certificates</Button>}
       <details className="instructions"><summary>Instructions &amp; duty checklist</summary><p>Arrive by {booking.shift.arrival}. Check in with your QR pass. {booking.event.duties}</p><p>Coordinator: Daniyar Karim · +7 701 555 0123</p></details>
     </article>)}</div> :
       <div className="empty-state"><span className="empty-icon">{tab === 'completed' ? '✦' : '↗'}</span><h3>{tab === 'completed' ? 'Your story is just beginning' : 'No shifts booked yet'}</h3><p>{tab === 'completed' ? 'Completed shifts will show up here after check-in.' : 'Find a cause you care about and join your first event.'}</p>{tab === 'upcoming' && <Button primary onClick={onBrowse}>Explore events</Button>}</div>}
@@ -405,9 +500,8 @@ function Scanner({ onScan, busy, result, error }) {
   </div>;
 }
 
-function Admin({ user, onDataChanged, onScan }) {
+function Admin({ user, tab, onTabChange, onDataChanged, onScan, onApprovals }) {
   const [overview, setOverview] = useState(null);
-  const [tab, setTab] = useState('overview');
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -444,8 +538,9 @@ function Admin({ user, onDataChanged, onScan }) {
   return <div className="page-stack admin-page">
     <div className="page-intro"><div><span className="eyebrow">{roleNames[user.role]} WORKSPACE</span><h1>Community, in motion.</h1><p>Manage your events, team approvals, and check-ins.</p></div></div>
     {['coordinator', 'organizer', 'admin'].includes(user.role) && <Button onClick={onScan}>Open QR scanner</Button>}
+    {['organizer', 'admin'].includes(user.role) && <Button onClick={onApprovals}>Review certificate approvals</Button>}
     <div className="admin-stats">{[['Volunteers', overview?.stats.volunteers], ['Awaiting approval', overview?.stats.pending], ['Registrations', overview?.stats.registrations], ['Checked in', overview?.stats.checkedIn]].map(([label, count]) => <div className="stat-card" key={label}><span>{label}</span><strong>{count ?? '—'}</strong></div>)}</div>
-    <div className="tab-row admin-tabs"><button className={tab === 'overview' ? 'active' : ''} onClick={() => setTab('overview')}>Overview</button><button className={tab === 'people' ? 'active' : ''} onClick={() => setTab('people')}>People {overview?.stats.pending ? <span>{overview.stats.pending}</span> : null}</button><button className={tab === 'events' ? 'active' : ''} onClick={() => setTab('events')}>Events</button></div>
+    <div className="tab-row admin-tabs"><button className={tab === 'overview' ? 'active' : ''} onClick={() => onTabChange('overview')}>Overview</button><button className={tab === 'people' ? 'active' : ''} onClick={() => onTabChange('people')}>People {overview?.stats.pending ? <span>{overview.stats.pending}</span> : null}</button><button className={tab === 'events' ? 'active' : ''} onClick={() => onTabChange('events')}>Events</button></div>
     {error && <p className="notice error" role="alert">{error}</p>}
     {message && <p className="notice success" role="status">{message}</p>}
     {!overview && !error && <p className="loading-copy">Loading your workspace…</p>}
@@ -468,7 +563,52 @@ function Admin({ user, onDataChanged, onScan }) {
   </div>;
 }
 
-function Profile({ user, onLogout, busy, dark, onTheme }) {
+function CertificateApprovals({ onDataChanged }) {
+  const [approvals, setApprovals] = useState([]);
+  const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+  const [busyId, setBusyId] = useState('');
+
+  async function refresh() {
+    try {
+      const result = await api.certificateApprovals();
+      setApprovals(result.approvals);
+      setError('');
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  }
+
+  useEffect(() => { refresh(); }, []);
+
+  async function approve(approval) {
+    setBusyId(approval.id);
+    setError('');
+    setMessage('');
+    try {
+      await api.approveCertificate(approval.id);
+      setMessage(`Approved ${approval.volunteerName}'s hours. Their certificate is now available.`);
+      await refresh();
+      await onDataChanged();
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  return <div className="page-stack admin-page">
+    <div className="page-intro"><div><span className="eyebrow">CERTIFICATE REVIEW</span><h2>Approve volunteer hours.</h2><p>Confirm checked-in shifts to issue certificates immediately.</p></div></div>
+    {error && <p className="notice error" role="alert">{error}</p>}
+    {message && <p className="notice success" role="status">{message}</p>}
+    {approvals.length ? <div className="approval-list">{approvals.map((approval) => <article className="approval-card" key={approval.id}>
+      <div><h3>{approval.volunteerName}</h3><p>{approval.eventTitle} · {approval.eventDate}</p><p>{approval.shiftTime} · {approval.hours} verified hours</p></div>
+      <Button primary disabled={Boolean(busyId)} onClick={() => approve(approval)}>{busyId === approval.id ? 'Approving…' : 'Approve & issue certificate'}</Button>
+    </article>)}</div> : !error && <div className="empty-state"><h3>All caught up</h3><p>Checked-in shifts waiting for certificate approval will appear here.</p></div>}
+  </div>;
+}
+
+function Profile({ user, onLogout, busy, dark, onTheme, onCertificates }) {
   return <div className="page-stack profile-page">
     <section className="profile-settings">
       <div className="language-switch" role="group" aria-label="Language"><span>KZ</span><span>RU</span><span className="selected" aria-current="true">EN</span></div>
@@ -480,26 +620,97 @@ function Profile({ user, onLogout, busy, dark, onTheme }) {
     <section className="profile-card"><span className="avatar huge">{user.fullName?.[0]?.toUpperCase() || 'V'}</span><h2>{user.fullName}</h2><p>{user.email}</p><span className="tag tag-done">{roleNames[user.role]}</span>
       {user.approvalStatus === 'pending' && <p className="notice">Your {roleNames[user.requestedRole]?.toLowerCase()} access request is waiting for an administrator’s approval. You can volunteer in the meantime.</p>}
       <div className="profile-details"><span>Phone<strong>{user.phone || 'Not provided'}</strong></span><span>Emergency contact<strong>{user.emergencyContact || 'Not provided'}</strong></span><span>Member since<strong>{new Date(user.createdAt).toLocaleDateString()}</strong></span></div>
+      <Button primary className="certificates-shortcut" onClick={onCertificates}>View digital certificates</Button>
     </section>
     <Button className="logout-button" onClick={onLogout} disabled={busy}>{busy ? 'Signing out…' : 'Sign out'}</Button>
   </div>;
 }
 
+function Certificates({ certificates, error, busy, onPreview, onDownload, onBack }) {
+  const pending = certificates.filter((certificate) => !certificateIsAvailable(certificate));
+  return <div className="page-stack certificates-page">
+    <section className="certificates-intro">
+      <h2>Your contribution, verified.</h2>
+      <p>Your coordinator reviews your checked-in hours. Approved certificates are ready to download immediately.</p>
+    </section>
+    {error && <p className="notice error" role="alert">{error}</p>}
+    {certificates.length ? <div className="certificate-list">
+      {certificates.map((certificate) => {
+        const available = certificateIsAvailable(certificate);
+        return <article className="certificate-card" key={certificate.id}>
+          <div className="certificate-card-heading">
+            <h3>{certificate.eventTitle}</h3>
+            <span className={`tag ${available ? 'tag-done' : ''}`}>{available ? 'Verified' : 'Pending'}</span>
+          </div>
+          <p>{certificate.eventDate} · {certificate.hours} verified hours</p>
+          <p className={`certificate-status ${available ? 'ready' : ''}`}>
+            {available ? 'Approved · ready to download' : 'Awaiting coordinator approval'}
+          </p>
+          {available ? <div className="certificate-actions">
+            <Button onClick={() => onPreview(certificate)}>Preview certificate</Button>
+            <Button primary onClick={() => onDownload(certificate)} disabled={busy}>{busy ? 'Preparing PDF…' : 'Download PDF'}</Button>
+          </div> : <Button disabled>Download PDF</Button>}
+        </article>;
+      })}
+    </div> : <div className="empty-state"><h3>No certificates yet</h3><p>Verified certificates for completed shifts will appear here.</p></div>}
+    {pending.length > 0 && <p className="notice">Pending certificates cannot be downloaded yet.</p>}
+    <Button onClick={onBack}>Back to profile</Button>
+  </div>;
+}
+
+function CertificatePreview({ certificate, volunteerName, error, busy, onDownload, onBack }) {
+  if (!certificate) return <div className="empty-state"><h3>Certificate not found</h3><Button onClick={onBack}>Back to certificates</Button></div>;
+  return <div className="page-stack certificate-preview-page">
+    <article className="certificate-art" aria-label="Certificate preview">
+      <Brand compact />
+      <p className="certificate-art-kicker">VERIFIED VOLUNTEER SERVICE</p>
+      <h2>Certificate of volunteering</h2>
+      <p>This certificate is awarded to</p>
+      <strong className="certificate-recipient">{volunteerName}</strong>
+      <p>In recognition of verified service at</p>
+      <h3>{certificate.eventTitle}</h3>
+      <strong>{certificate.hours} verified volunteer hours</strong>
+      <p>{certificate.location} · {certificate.eventDate}</p>
+      <span className="certificate-code">Certificate ID: {certificate.code}</span>
+    </article>
+    {error && <p className="notice error" role="alert">{error}</p>}
+    <Button primary onClick={() => onDownload(certificate)} disabled={busy}>{busy ? 'Preparing PDF…' : 'Download PDF'}</Button>
+    <Button onClick={onBack}>Back to certificates</Button>
+  </div>;
+}
+
+function CertificateDownload({ certificate, volunteerName, onBack }) {
+  if (!certificate) return <div className="empty-state"><h3>Certificate not found</h3><Button onClick={onBack}>Back to certificates</Button></div>;
+  return <div className="page-stack certificate-download-page">
+    <div className="notice success"><strong>Success</strong><span>PDF download prepared</span></div>
+    <h2>Your certificate is ready.</h2>
+    <p>VolunCrew-{certificate.code}.pdf</p>
+    <p>{volunteerName} · {certificate.hours} verified hours</p>
+    <Button primary onClick={onBack}>Back to certificates</Button>
+  </div>;
+}
+
 function App() {
+  const initialRoute = useRef(readAppRoute()).current;
   const [page, setPage] = useState('loading');
-  const [authMode, setAuthMode] = useState('welcome');
+  const [authMode, setAuthMode] = useState(initialRoute.authMode);
   const [user, setUser] = useState(null);
   const [events, setEvents] = useState([]);
   const [bookings, setBookings] = useState([]);
-  const [selectedEvent, setSelectedEvent] = useState(null);
+  const [selectedEvent, setSelectedEvent] = useState(initialRoute.eventId);
   const [selectedBooking, setSelectedBooking] = useState(null);
-  const [selection, setSelection] = useState({ shiftIndex: 0, stationIndex: 0 });
+  const [selection, setSelection] = useState(initialRoute.selection);
+  const [shiftTab, setShiftTab] = useState(initialRoute.shiftTab);
+  const [adminTab, setAdminTab] = useState(initialRoute.adminTab);
   const [query, setQuery] = useState('');
   const [setupNeeded, setSetupNeeded] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [sosRequest, setSOSRequest] = useState(null);
+  const [selectedCertificateId, setSelectedCertificateId] = useState(initialRoute.certificateId);
+  const [certificateError, setCertificateError] = useState('');
+  const [certificateBusy, setCertificateBusy] = useState(false);
   const [dark, setDark] = useState(localStorage.getItem('voluncrew-theme') === 'dark');
   const [scanResult, setScanResult] = useState(null);
   const [scanError, setScanError] = useState('');
@@ -515,11 +726,63 @@ function App() {
     const result = await api.events();
     setEvents(result.events);
   }
+
+  function navigate(next, context = {}, { replace = false } = {}) {
+    const value = (key, fallback) => Object.prototype.hasOwnProperty.call(context, key) ? context[key] : fallback;
+    const routeContext = {
+      authMode: value('authMode', authMode),
+      eventId: value('eventId', selectedEvent),
+      bookingId: value('bookingId', selectedBooking?.id || bookings[0]?.id || null),
+      certificateId: value('certificateId', selectedCertificateId),
+      sosRequestId: value('sosRequestId', sosRequest?.id || null),
+      selection: value('selection', selection),
+      shiftTab: value('shiftTab', shiftTab),
+      adminTab: value('adminTab', adminTab),
+    };
+    const path = appPathFor(next, routeContext);
+    if (`${window.location.pathname}${window.location.search}` !== path) {
+      window.history[replace ? 'replaceState' : 'pushState']({}, '', path);
+    }
+    if (Object.prototype.hasOwnProperty.call(context, 'authMode')) setAuthMode(context.authMode);
+    if (Object.prototype.hasOwnProperty.call(context, 'eventId')) setSelectedEvent(context.eventId);
+    if (Object.prototype.hasOwnProperty.call(context, 'booking')) {
+      setSelectedBooking(context.booking);
+    } else if (Object.prototype.hasOwnProperty.call(context, 'bookingId')) {
+      setSelectedBooking(bookings.find((booking) => booking.id === context.bookingId) || null);
+    }
+    if (Object.prototype.hasOwnProperty.call(context, 'certificateId')) setSelectedCertificateId(context.certificateId);
+    if (Object.prototype.hasOwnProperty.call(context, 'selection')) setSelection(context.selection);
+    if (Object.prototype.hasOwnProperty.call(context, 'shiftTab')) setShiftTab(context.shiftTab);
+    if (Object.prototype.hasOwnProperty.call(context, 'adminTab')) setAdminTab(context.adminTab);
+    setPage(next);
+    setError('');
+    setNotice('');
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
+  }
+
+  function changeRegistrationSelection(nextSelection) {
+    setSelection(nextSelection);
+    const path = appPathFor('registration', { eventId: selectedEvent, selection: nextSelection });
+    window.history.replaceState({}, '', path);
+  }
+
+  function changeShiftTab(nextTab) {
+    setShiftTab(nextTab);
+    const path = appPathFor('shifts', { shiftTab: nextTab });
+    window.history.replaceState({}, '', path);
+  }
+
+  function changeAdminTab(nextTab) {
+    setAdminTab(nextTab);
+    const path = appPathFor('admin', { adminTab: nextTab });
+    window.history.replaceState({}, '', path);
+  }
+
   async function completeSignIn(account) {
     setUser(account);
     setError('');
     await Promise.all([refreshBookings(), refreshEvents()]);
-    setPage(account.role === 'admin' || account.role === 'organizer' ? 'admin' : 'events');
+    navigate(account.role === 'admin' || account.role === 'organizer' ? 'admin' : 'events', {}, { replace: true });
   }
   useEffect(() => {
     let active = true;
@@ -533,15 +796,75 @@ function App() {
           const result = await api.registrations();
           if (!active) return;
           setBookings(result.registrations);
-          setPage(me.user.role === 'admin' || me.user.role === 'organizer' ? 'admin' : 'events');
+          const route = initialRoute;
+          const destination = pageForAccount(route, me.user, result.registrations);
+          const selected = route.bookingId ? result.registrations.find((booking) => booking.id === route.bookingId) || null : null;
+          setSelectedEvent(route.eventId);
+          setSelectedBooking(selected);
+          setSelection(route.selection);
+          setShiftTab(route.shiftTab);
+          setAdminTab(route.adminTab);
+          setSelectedCertificateId(route.certificateId);
+          if (route.page === 'sos-confirmation' && route.sosRequestId) {
+            try {
+              const requestResult = await api.sosRequest(route.sosRequestId);
+              if (!active) return;
+              setSOSRequest(requestResult.request);
+            } catch (requestError) {
+              if (!active) return;
+              setError(requestError.message);
+            }
+          }
+          if (!active) return;
+          setPage(destination);
+          const destinationPath = appPathFor(destination, {
+            ...route,
+            bookingId: selected?.id || route.bookingId,
+          });
+          window.history.replaceState({}, '', destinationPath);
         } else {
-          setAuthMode('welcome');
+          const mode = initialRoute.page === 'welcome' ? initialRoute.authMode : 'login';
+          setAuthMode(mode);
           setPage('welcome');
+          window.history.replaceState({}, '', appPathFor('welcome', { authMode: mode }));
         }
       })
       .catch((requestError) => { if (active) { setError(requestError.message); setPage('welcome'); } });
     return () => { active = false; };
   }, []);
+  useEffect(() => {
+    async function handlePopState() {
+      const route = readAppRoute();
+      if (!user) {
+        const mode = route.page === 'welcome' ? route.authMode : 'login';
+        setAuthMode(mode);
+        setPage('welcome');
+        window.history.replaceState({}, '', appPathFor('welcome', { authMode: mode }));
+        return;
+      }
+      const destination = pageForAccount(route, user, bookings);
+      setAuthMode(route.authMode);
+      setSelectedEvent(route.eventId);
+      setSelectedBooking(route.bookingId ? bookings.find((booking) => booking.id === route.bookingId) || null : null);
+      setSelection(route.selection);
+      setShiftTab(route.shiftTab);
+      setAdminTab(route.adminTab);
+      setSelectedCertificateId(route.certificateId);
+      setSOSRequest(null);
+      if (route.page === 'sos-confirmation' && route.sosRequestId) {
+        try {
+          const requestResult = await api.sosRequest(route.sosRequestId);
+          setSOSRequest(requestResult.request);
+        } catch (requestError) {
+          setError(requestError.message);
+        }
+      }
+      setPage(destination);
+      window.history.replaceState({}, '', appPathFor(destination, route));
+    }
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [user, bookings]);
   useEffect(() => {
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
     localStorage.setItem('voluncrew-theme', dark ? 'dark' : 'light');
@@ -550,14 +873,10 @@ function App() {
     if (page !== 'loading') requestAnimationFrame(() => heading.current?.focus({ preventScroll: true }));
   }, [page]);
 
-  const navigate = (next) => {
-    setPage(next);
-    setError('');
-    setNotice('');
-    if (bodyRef.current) bodyRef.current.scrollTop = 0;
-  };
   const event = events.find((item) => item.id === selectedEvent);
   const currentBooking = selectedBooking || bookings[0] || null;
+  const certificates = bookings.filter((booking) => booking.checkedInAt).map(certificateFromBooking);
+  const selectedCertificate = certificates.find((certificate) => certificate.id === selectedCertificateId) || null;
   const canScan = ['coordinator', 'organizer', 'admin'].includes(user?.role);
   const canAdmin = ['organizer', 'admin'].includes(user?.role);
   const pageTitles = {
@@ -573,23 +892,25 @@ function App() {
     'sos-confirmation': 'Assistance requested',
     'sos-inbox': 'Urgent requests',
     admin: user?.role === 'coordinator' ? 'Coordinator dashboard' : 'Dashboard',
+    approvals: 'Certificate approvals',
     profile: 'My profile',
+    certificates: 'Certificates',
+    'certificate-preview': 'Certificate preview',
+    'pdf-download': 'PDF download',
   };
 
   function openEvent(id) {
-    setSelectedEvent(id);
-    setSelection({ shiftIndex: 0, stationIndex: 0 });
-    navigate('details');
+    navigate('details', { eventId: id, selection: { shiftIndex: 0, stationIndex: 0 } });
   }
   async function confirmRegistration() {
     if (!event) return;
     setBusy(true); setError('');
     try {
       const result = await api.registerForEvent({ eventId: event.id, ...selection });
-      setSelectedBooking(result.registration);
-      await Promise.all([refreshBookings(), refreshEvents()]);
+      const [updatedBookings] = await Promise.all([refreshBookings(), refreshEvents()]);
+      const confirmedBooking = updatedBookings.find((booking) => booking.id === result.registration.id) || result.registration;
       setNotice('Your spot is confirmed. Your personal QR pass is ready.');
-      navigate('confirmation');
+      navigate('confirmation', { bookingId: result.registration.id, booking: confirmedBooking });
     } catch (requestError) { setError(requestError.message); }
     finally { setBusy(false); }
   }
@@ -597,7 +918,10 @@ function App() {
     setBusy(true);
     try {
       await api.logout();
-      setUser(null); setBookings([]); setPage('welcome'); setAuthMode('welcome');
+      setUser(null);
+      setBookings([]);
+      setSelectedBooking(null);
+      navigate('welcome', { authMode: 'welcome' }, { replace: true });
     } catch (requestError) { setError(requestError.message); }
     finally { setBusy(false); }
   }
@@ -615,7 +939,7 @@ function App() {
     try {
       const result = await api.createSOSRequest(body);
       setSOSRequest(result.request);
-      navigate('sos-confirmation');
+      navigate('sos-confirmation', { sosRequestId: result.request.id });
     } catch (requestError) {
       setError(requestError instanceof TypeError
         ? 'The SOS request could not be sent. Check your connection and try again.'
@@ -624,13 +948,51 @@ function App() {
       setBusy(false);
     }
   }
-  const activePage = { details: 'events', registration: 'events', confirmation: 'shifts', 'sos-confirmation': 'shifts', sos: 'shifts', 'sos-inbox': 'admin', pass: 'pass', map: 'map', admin: 'admin', scan: 'scan', profile: 'profile' }[page] || page;
+  async function openCertificates() {
+    setSelectedCertificateId(null);
+    setCertificateError('');
+    try {
+      await refreshBookings();
+    } catch (requestError) {
+      setCertificateError(requestError.message);
+    }
+    navigate('certificates');
+  }
+  function openCertificate(certificate) {
+    setCertificateError('');
+    navigate('certificate-preview', { certificateId: certificate.id });
+  }
+  async function downloadCertificate(certificate) {
+    if (!certificateIsAvailable(certificate)) {
+      setCertificateError('This certificate is still being verified and cannot be downloaded yet.');
+      return;
+    }
+    setCertificateBusy(true);
+    setCertificateError('');
+    try {
+      const pdf = await generateCertificatePdf(certificate, user.fullName);
+      const url = URL.createObjectURL(pdf);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `VolunCrew-${certificate.code}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      navigate('pdf-download', { certificateId: certificate.id });
+    } catch (downloadError) {
+      setCertificateError(downloadError.message);
+    } finally {
+      setCertificateBusy(false);
+    }
+  }
+  const activePage = { details: 'events', registration: 'events', confirmation: 'shifts', 'sos-confirmation': 'shifts', sos: 'shifts', 'sos-inbox': 'admin', pass: 'pass', map: 'map', admin: 'admin', approvals: user?.role === 'coordinator' ? 'approvals' : 'admin', scan: 'scan', profile: 'profile', certificates: 'profile', 'certificate-preview': 'profile', 'pdf-download': 'profile' }[page] || page;
   const navigation = user?.role === 'coordinator'
     ? [
       { id: 'events', icon: 'calendar', label: 'Events' },
       { id: 'scan', icon: 'qr', label: 'QR scanner', show: canScan },
       { id: 'shifts', icon: 'bag', label: 'My shifts' },
-      { id: 'map', icon: 'map', label: 'Map' },
+      { id: 'approvals', icon: 'groups', label: 'Approvals' },
       { id: 'profile', icon: 'person', label: 'Profile' },
     ]
     : canAdmin
@@ -650,7 +1012,7 @@ function App() {
       ];
 
   if (page === 'loading') return <div className="loading-screen"><Brand /><span>Preparing your community…</span></div>;
-  if (!user || page === 'welcome') return <div className={`app-root ${dark ? 'theme-dark' : ''}`}><Welcome needsAdmin={setupNeeded} authMode={authMode} onMode={setAuthMode} onComplete={completeSignIn} onError={setError} error={error} dark={dark} onTheme={() => setDark(!dark)} /></div>;
+  if (!user || page === 'welcome') return <div className={`app-root ${dark ? 'theme-dark' : ''}`}><Welcome needsAdmin={setupNeeded} authMode={authMode} onMode={(mode) => navigate('welcome', { authMode: mode })} onComplete={completeSignIn} onError={setError} error={error} dark={dark} onTheme={() => setDark(!dark)} /></div>;
   return <div className={`app-root ${dark ? 'theme-dark' : ''}`}>
     <Header
       title={pageTitles[page] || 'VolunCrew'}
@@ -662,22 +1024,26 @@ function App() {
     <main className="app-content" ref={bodyRef}>
       {page === 'events' && <Events events={events} bookings={bookings} query={query} setQuery={setQuery} openEvent={openEvent} openShifts={() => navigate('shifts')} user={user} />}
       {page === 'details' && event && <EventDetails event={event} back={() => navigate('events')} apply={() => navigate('registration')} />}
-      {page === 'registration' && event && <Registration event={event} selection={selection} setSelection={setSelection} back={() => navigate('details')} confirm={confirmRegistration} busy={busy} />}
+      {page === 'registration' && event && <Registration event={event} selection={selection} setSelection={changeRegistrationSelection} back={() => navigate('details')} confirm={confirmRegistration} busy={busy} />}
       {page === 'confirmation' && currentBooking && <div className="page-stack confirmation-page"><span className="success-icon">✓</span><span className="eyebrow">REGISTRATION CONFIRMED</span><h1>Thank you for showing up.</h1><p className="lead">Your time makes a difference. Your shift details and pass are ready.</p><article className="shift-card"><span className="tag tag-done">Confirmed</span><h2>{currentBooking.event.title}</h2><p>{currentBooking.event.date} · {currentBooking.shift.time} · {currentBooking.shift.hours} hours</p><p>{currentBooking.station.name} · Arrive by {currentBooking.shift.arrival}</p></article><Button primary onClick={() => navigate('pass')}>Open my QR pass</Button><Button onClick={() => navigate('shifts')}>View all my shifts</Button></div>}
-      {page === 'shifts' && <Shifts bookings={bookings} onPass={(booking) => { setSelectedBooking(booking); navigate('pass'); }} onMap={(booking) => { setSelectedBooking(booking); navigate('map'); }} onBrowse={() => navigate('events')} />}
+      {page === 'shifts' && <Shifts bookings={bookings} tab={shiftTab} onTabChange={changeShiftTab} onPass={(booking) => navigate('pass', { bookingId: booking.id })} onMap={(booking) => navigate('map', { bookingId: booking.id })} onBrowse={() => navigate('events')} onCertificates={openCertificates} />}
       {page === 'pass' && <PassPage booking={currentBooking} user={user} onShifts={() => navigate('shifts')} />}
       {page === 'map' && <div className="page-stack"><div className="page-intro"><div><span className="eyebrow">GETTING THERE</span><h1>Your event map.</h1><p>Find your station and meet your team.</p></div></div><VenueMap booking={currentBooking} /></div>}
       {page === 'scan' && canScan && <Scanner onScan={onScan} busy={busy} result={scanResult} error={scanError} />}
       {page === 'sos' && <SOSForm booking={currentBooking} busy={busy} error={error} onSubmit={submitSOS} />}
       {page === 'sos-confirmation' && <SOSConfirmation request={sosRequest} onReturn={() => navigate(bookings.length ? 'shifts' : 'events')} returnLabel={bookings.length ? 'Return to my shift' : 'Return to events'} />}
       {page === 'sos-inbox' && canScan && <SOSInbox />}
-      {page === 'admin' && canAdmin && <Admin user={user} onDataChanged={() => { refreshEvents(); refreshBookings(); }} onScan={() => navigate('scan')} />}
-      {page === 'profile' && <Profile user={user} onLogout={logout} busy={busy} dark={dark} onTheme={setDark} />}
+      {page === 'admin' && canAdmin && <Admin user={user} tab={adminTab} onTabChange={changeAdminTab} onDataChanged={() => { refreshEvents(); refreshBookings(); }} onScan={() => navigate('scan')} onApprovals={() => navigate('approvals')} />}
+      {page === 'approvals' && canScan && <CertificateApprovals onDataChanged={refreshBookings} />}
+      {page === 'profile' && <Profile user={user} onLogout={logout} busy={busy} dark={dark} onTheme={setDark} onCertificates={openCertificates} />}
+      {page === 'certificates' && <Certificates certificates={certificates} error={certificateError} busy={certificateBusy} onPreview={openCertificate} onDownload={downloadCertificate} onBack={() => navigate('profile')} />}
+      {page === 'certificate-preview' && <CertificatePreview certificate={selectedCertificate} volunteerName={user.fullName} error={certificateError} busy={certificateBusy} onDownload={downloadCertificate} onBack={openCertificates} />}
+      {page === 'pdf-download' && <CertificateDownload certificate={selectedCertificate} volunteerName={user.fullName} onBack={openCertificates} />}
       {error && !['scan', 'admin', 'sos', 'sos-inbox'].includes(page) && <p className="notice error global-error" role="alert">{error}</p>}
       {page === 'details' && !event && <div className="empty-state"><h3>Event not found</h3><Button onClick={() => navigate('events')}>Back to events</Button></div>}
     </main>
     <nav className="bottom-nav" aria-label="Main navigation">
-      {navigation.filter((item) => item.show !== false).map((item) => <button key={item.id} className={activePage === item.id ? 'active' : ''} aria-label={item.label} aria-current={activePage === item.id ? 'page' : undefined} onClick={() => { setSelectedBooking(null); navigate(item.id); }}><Icon name={item.icon} /><span className="nav-label">{item.label}</span></button>)}
+      {navigation.filter((item) => item.show !== false).map((item) => <button key={item.id} className={activePage === item.id ? 'active' : ''} aria-label={item.label} aria-current={activePage === item.id ? 'page' : undefined} onClick={() => navigate(item.id)}><Icon name={item.icon} /><span className="nav-label">{item.label}</span></button>)}
     </nav>
   </div>;
 }

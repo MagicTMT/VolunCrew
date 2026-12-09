@@ -28,6 +28,7 @@ export const api = {
   registerForEvent: (body) => request('/registrations', { method: 'POST', body: json(body) }),
   createSOSRequest: (body) => request('/sos/requests', { method: 'POST', body: json(body) }),
   sosRequests: () => request('/sos/requests'),
+  sosRequest: (id) => request(`/sos/requests/${encodeURIComponent(id)}`),
   adminOverview: () => request('/admin/overview'),
   updateUserRole: (id, role) => request(`/admin/users/${encodeURIComponent(id)}/role`, {
     method: 'PATCH',
@@ -35,4 +36,6 @@ export const api = {
   }),
   createEvent: (body) => request('/admin/events', { method: 'POST', body: json(body) }),
   checkIn: (code) => request('/check-in', { method: 'POST', body: json({ code }) }),
+  certificateApprovals: () => request('/coordinator/approvals'),
+  approveCertificate: (id) => request(`/coordinator/approvals/${encodeURIComponent(id)}`, { method: 'PATCH' }),
 };

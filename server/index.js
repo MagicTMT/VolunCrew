@@ -108,6 +108,7 @@ function serializeRegistration(registration) {
     qrCode: registration.qrCode,
     status: registration.status,
     checkedInAt: registration.checkedInAt || null,
+    certificateApprovedAt: registration.certificateApprovedAt || null,
     createdAt: registration.createdAt,
   };
 }
@@ -353,6 +354,59 @@ async function route(req, res) {
     }));
     return respond(res, 200, { requests });
   }
+  const sosRequestMatch = pathname.match(/^\/api\/sos\/requests\/([^/]+)$/);
+  if (method === 'GET' && sosRequestMatch) {
+    const user = await requireUser(req);
+    const id = decodeURIComponent(sosRequestMatch[1]);
+    const request = store.sosRequests.find((item) => item.id === id && item.userId === user.id);
+    if (!request) fail(404, 'SOS request not found.');
+    return respond(res, 200, {
+      request: {
+        id: request.id,
+        type: request.type,
+        location: request.location,
+        status: request.status,
+        createdAt: request.createdAt,
+        eventTitle: request.eventId ? store.events[request.eventId]?.title || '' : '',
+      },
+    });
+  }
+  if (method === 'GET' && pathname === '/api/coordinator/approvals') {
+    await requireRole(req, ['coordinator', 'organizer', 'admin']);
+    const approvals = store.registrations
+      .filter((item) => item.checkedInAt && !item.certificateApprovedAt)
+      .slice()
+      .reverse()
+      .map((item) => {
+        const registration = serializeRegistration(item);
+        return {
+          id: item.id,
+          volunteerName: store.users.find((user) => user.id === item.userId)?.fullName || 'Volunteer',
+          eventTitle: registration.event.title,
+          eventDate: registration.event.date,
+          shiftTime: registration.shift.time,
+          hours: Number(registration.shift.hours) || 0,
+          checkedInAt: item.checkedInAt,
+        };
+      });
+    return respond(res, 200, { approvals });
+  }
+  const certificateApprovalMatch = pathname.match(/^\/api\/coordinator\/approvals\/([^/]+)$/);
+  if (method === 'PATCH' && certificateApprovalMatch) {
+    const coordinator = await requireRole(req, ['coordinator', 'organizer', 'admin']);
+    const id = decodeURIComponent(certificateApprovalMatch[1]);
+    const registration = await updateStore(() => {
+      const match = store.registrations.find((item) => item.id === id);
+      if (!match) fail(404, 'Registration not found.');
+      if (!match.checkedInAt) fail(409, 'The volunteer must be checked in before their hours can be approved.');
+      if (!match.certificateApprovedAt) {
+        match.certificateApprovedAt = new Date().toISOString();
+        match.certificateApprovedBy = coordinator.id;
+      }
+      return match;
+    });
+    return respond(res, 200, { registration: serializeRegistration(registration) });
+  }
   if (method === 'POST' && pathname === '/api/check-in') {
     await requireRole(req, ['coordinator', 'organizer', 'admin']);
     const body = await bodyOf(req);
@@ -448,7 +502,7 @@ async function serveStatic(pathname, res) {
   try {
     const content = await readFile(requested);
     const ext = path.extname(requested);
-    const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2' };
+    const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2', '.ttf': 'font/ttf' };
     res.writeHead(200, { 'Content-Type': types[ext] || 'application/octet-stream' });
     res.end(content);
   } catch {
