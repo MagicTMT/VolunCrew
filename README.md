@@ -27,6 +27,7 @@ Build and run the production image with persistent application data:
 
 ```sh
 docker build -t voluncrew .
+
 docker volume create voluncrew-data
 docker run --name voluncrew -p 3001:3001 --mount source=voluncrew-data,target=/app/data voluncrew
 ```
