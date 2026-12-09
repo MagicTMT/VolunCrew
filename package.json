@@ -7,16 +7,19 @@
     "node": ">=20.19.0"
   },
   "scripts": {
-    "dev": "vite --host 0.0.0.0",
+    "dev": "concurrently -k -n API,WEB \"node server/index.js\" \"vite --host 0.0.0.0\"",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "start": "node server/index.js"
   },
   "dependencies": {
     "@fontsource/inter": "^5.3.1",
+    "qrcode": "^1.5.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "concurrently": "^9.2.5",
     "vite": "^7.0.0"
   }
 }

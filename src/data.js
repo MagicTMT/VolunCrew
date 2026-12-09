@@ -3,7 +3,7 @@ export const events = {
     title: 'Almaty Summer Festival',
     shortName: 'Summer Festival',
     day: '18',
-    date: '18 July 2026',
+    date: '18 July 2027',
     schedule: '09:00–22:00',
     location: 'Central Park, Almaty',
     category: 'Festival',
@@ -22,7 +22,7 @@ export const events = {
     title: 'Riverside Clean-up',
     shortName: 'Riverside Clean-up',
     day: '25',
-    date: '25 July 2026',
+    date: '25 July 2027',
     schedule: '09:00–12:00',
     location: 'Esentai River',
     category: 'Environment',
@@ -35,29 +35,3 @@ export const events = {
     stations: [{ name: 'Meeting point', places: 8 }],
   },
 };
-
-const storageKey = 'voluncrew-registrations-v1';
-
-export function loadRegistrations() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(storageKey));
-    return Object.entries(saved ?? {}).reduce((registrations, [id, selection]) => {
-      const event = Object.hasOwn(events, id) && events[id];
-      if (event && event.shifts[selection?.shift] && event.stations[selection?.station]) {
-        registrations[id] = selection;
-      }
-      return registrations;
-    }, {});
-  } catch {
-    return {};
-  }
-}
-
-export function saveRegistrations(registrations) {
-  try {
-    localStorage.setItem(storageKey, JSON.stringify(registrations));
-    return true;
-  } catch {
-    return false;
-  }
-}
